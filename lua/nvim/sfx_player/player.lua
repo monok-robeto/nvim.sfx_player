@@ -7,6 +7,8 @@
 
 local Player = {}
 
+local uv = vim.uv or vim.loop -- vim.uv only exists on Neovim >= 0.10
+
 math.randomseed(os.time())
 
 ---@type SfxPlayer.Config
@@ -55,7 +57,9 @@ local state = {
   meta = {}, -- ffprobe metadata
   duration = 0,
   time_pos = 0,
+  time_pos_at = 0, -- uv.now() when time_pos was last set
   volume = 100,
+  volume_changed_at = 0, -- uv.now() of the last local volume change
   paused = false,
   closing = false,
   eof_reached = false, -- mirrors mpv's `eof-reached` property, edge-triggers advance()
@@ -252,6 +256,25 @@ local function bar_segments(pos, dur)
   }
 end
 
+-- Estimated playback position right now: the last known time-pos plus the
+-- wall-clock time since we learned it. Keeps the timeline moving smoothly
+-- between polls instead of lagging one poll (or more) behind the audio.
+local function current_pos()
+  local pos = state.time_pos
+  if not state.paused then
+    pos = pos + (uv.now() - state.time_pos_at) / 1000
+  end
+  if state.duration > 0 then
+    pos = math.min(pos, state.duration)
+  end
+  return pos
+end
+
+local function set_pos(pos)
+  state.time_pos = pos
+  state.time_pos_at = uv.now()
+end
+
 local function render()
   if not (state.buf and vim.api.nvim_buf_is_valid(state.buf)) then
     return
@@ -293,8 +316,9 @@ local function render()
   rows[#rows + 1] = { { "  " .. meta2, HL.meta } }
   rows[#rows + 1] = {}
 
-  local bar_row = { { "  " .. icon .. "  ", HL.icon }, { fmt_time(state.time_pos) .. " ", HL.time } }
-  vim.list_extend(bar_row, bar_segments(state.time_pos, state.duration))
+  local pos = current_pos()
+  local bar_row = { { "  " .. icon .. "  ", HL.icon }, { fmt_time(pos) .. " ", HL.time } }
+  vim.list_extend(bar_row, bar_segments(pos, state.duration))
   bar_row[#bar_row + 1] = { " " .. fmt_time(state.duration), HL.time }
   rows[#rows + 1] = bar_row
 
@@ -501,12 +525,21 @@ local function process_line(line)
 
   if msg.request_id and msg.error == "success" then
     if msg.request_id == 1 and type(msg.data) == "number" then
-      state.time_pos = msg.data
+      set_pos(msg.data)
     elseif msg.request_id == 2 and type(msg.data) == "number" then
       state.duration = msg.data
     elseif msg.request_id == 3 then
-      state.paused = msg.data == true
+      local paused = msg.data == true
+      if paused ~= state.paused then
+        set_pos(current_pos())
+      end
+      state.paused = paused
     elseif msg.request_id == 4 and type(msg.data) == "number" then
+      -- A poll sent before the last key press can still carry the old value.
+      -- Ignore replies for a short while so the % doesn't jump back.
+      if uv.now() - state.volume_changed_at < 2 * cfg.update_interval + 100 then
+        return
+      end
       state.volume = math.floor(msg.data + 0.5)
     elseif msg.request_id == 5 then
       -- edge-triggered: mpv keeps `eof-reached` true until the next file
@@ -580,6 +613,7 @@ end
 
 local function toggle_pause()
   send { command = { "cycle", "pause" } }
+  set_pos(current_pos()) -- freeze/resume the estimate from where it is now
   state.paused = not state.paused
   render()
 end
@@ -587,13 +621,13 @@ end
 local function seek(delta)
   send { command = { "seek", delta, "relative" } }
   -- optimistic update so the bar reacts instantly; next poll reconciles.
-  local pos = state.time_pos + delta
+  local pos = current_pos() + delta
   if state.duration > 0 then
     pos = math.max(0, math.min(state.duration, pos))
   else
     pos = math.max(0, pos)
   end
-  state.time_pos = pos
+  set_pos(pos)
   render()
 end
 
@@ -601,6 +635,7 @@ local function change_volume(delta)
   send { command = { "add", "volume", delta } }
   -- optimistic update so the % reacts instantly; next poll reconciles.
   state.volume = math.max(0, math.min(130, state.volume + delta))
+  state.volume_changed_at = uv.now()
   render()
 end
 
@@ -651,7 +686,7 @@ local function load_track(idx)
   state.file = path
   state.meta = probe(path)
   state.duration = state.meta.duration or 0
-  state.time_pos = 0
+  set_pos(0)
   state.paused = false
   state.eof_reached = false
   send { command = { "loadfile", path, "replace" } }
@@ -842,7 +877,7 @@ function Player.open(path)
   end
   state.meta = probe(path)
   state.duration = state.meta.duration or 0
-  state.time_pos = 0
+  set_pos(0)
   state.paused = false
   state.eof_reached = false
   state.volume = cfg.default_volume
@@ -860,6 +895,7 @@ function Player.open(path)
     "--really-quiet",
     "--keep-open=yes",
     "--volume=" .. cfg.default_volume,
+    "--audio-buffer=" .. (cfg.audio_buffer or 0.05),
     "--input-ipc-server=" .. state.sock,
   }
   if wants_native_loop() then

@@ -18,6 +18,9 @@ M.defaults = {
   -- Playback.
   default_volume = 100, -- 0-130 (mpv soft volume)
   volume_step = 5, -- % per key press
+  -- Seconds of decoded audio mpv keeps queued. Volume/seek changes only
+  -- become audible once this buffer drains, so keep it small.
+  audio_buffer = 0.05,
   seek_step = 3, -- seconds per seek
 
   -- Starting playback mode. Opening a file scans its folder for sibling
